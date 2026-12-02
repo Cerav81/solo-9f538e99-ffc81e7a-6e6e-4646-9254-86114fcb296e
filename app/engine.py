@@ -24,7 +24,7 @@ IGMPv2 退组模型（RFC 2236 简化模型）
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from threading import Lock
+from threading import RLock
 from typing import Optional
 
 # ---------------------------------------------------------------------------
@@ -99,10 +99,27 @@ class PendingState:
 
 @dataclass
 class Engine:
-    """线程安全的单例模拟引擎（Flask 多线程下用锁保护）。"""
+    """线程安全的单例模拟引擎（Flask 多线程下用锁保护）。
 
-    lock: Lock = field(default_factory=Lock)
+    并发约定
+    --------
+    所有会改变状态的操作（tick / reset / join / leave / 手工查询）都在
+    ``self.lock`` 内完成“改状态 + 生成快照”两件事，保证每个 HTTP 请求
+    拿到的快照恰好是它自己那一步完成时刻的状态：并发推进时各回各拍，
+    复位后也不会把第 0 拍快照回给先前已完成的推进请求。
+
+    ``epoch`` 是单调递增的“轮次”：每次复位开新一轮（初始为第 1 轮）。
+    快照同时带 ``epoch``、``beat`` 与 ``seq``：前两者标明“第几轮第几拍”，
+    ``seq`` 是跨复位单调递增的操作序号，前端据此判定响应到达时的物理新旧。
+    """
+
+    lock: RLock = field(default_factory=RLock)
+    epoch: int = 0
     beat: int = 0
+    # 单调递增的操作序号：每完成一次变更（tick/reset/join/leave/query）+1，
+    # 复位也不会归零。前端据此判断响应的物理先后：仅靠 (epoch, beat) 无法
+    # 区分“迟到的旧轮次复位”与“真正到达的新轮次复位”。
+    seq: int = 0
     # subs[decoder_id] = set(group_id)
     subs: dict[str, set[str]] = field(default_factory=dict)
     # fwd[(port, group)] = "on" | "pending" | "off"
@@ -112,20 +129,24 @@ class Engine:
     packets: list[Packet] = field(default_factory=list)
     queries_by_beat: dict[int, list[QueryRec]] = field(default_factory=dict)
     op_queue: list[dict] = field(default_factory=list)
-    last_reset: int = 0
 
     def __post_init__(self) -> None:
-        self.reset()
+        # 构造首轮状态但不消耗操作序号：对外可执行的第一次变更才是 seq=1
+        self._reset_locked()
 
     # ------------------------------------------------------------------
     # 初始化 / 复位
     # ------------------------------------------------------------------
 
-    def reset(self) -> None:
+    def reset(self) -> dict:
+        """复位到新一轮第 0 拍，并原子返回复位完成时刻的快照。"""
         with self.lock:
+            self.seq += 1
             self._reset_locked()
+            return self._snapshot_locked()
 
     def _reset_locked(self) -> None:
+        self.epoch += 1
         self.beat = 0
         self.subs = {d["id"]: set(d["subs"]) for d in DECODERS}
         self.fwd = {}
@@ -134,7 +155,6 @@ class Engine:
         self.packets = []
         self.queries_by_beat = {}
         self.op_queue = []
-        self.last_reset += 1
 
         # 预置订阅：所有被订阅的 (端口, 组) 初始即转发，解码器上报告。
         for d in DECODERS:
@@ -157,20 +177,26 @@ class Engine:
                    "初始化完成：第 1 拍起交换机按当前成员关系转发 UDP 探测包")
 
     # ------------------------------------------------------------------
-    # 对外操作（网页按钮），全部进入操作队列，在下一拍开头统一处理
+    # 对外操作（网页按钮），全部进入操作队列，在下一拍开头统一处理。
+    # 每个方法都在同一把锁内完成“入队 + 快照”，返回的快照即本次请求
+    # 完成时刻的状态（轮次、拍号随快照返回）。
     # ------------------------------------------------------------------
 
-    def join(self, decoder_id: str, group_id: str) -> None:
+    def join(self, decoder_id: str, group_id: str) -> dict:
         with self.lock:
             self._validate(decoder_id, group_id)
             self.op_queue.append({"op": "join", "decoder": decoder_id, "group": group_id})
+            self.seq += 1
+            return self._snapshot_locked()
 
-    def leave(self, decoder_id: str, group_id: str) -> None:
+    def leave(self, decoder_id: str, group_id: str) -> dict:
         with self.lock:
             self._validate(decoder_id, group_id)
             self.op_queue.append({"op": "leave", "decoder": decoder_id, "group": group_id})
+            self.seq += 1
+            return self._snapshot_locked()
 
-    def manual_query(self, port_id: str, scope: str) -> None:
+    def manual_query(self, port_id: str, scope: str) -> dict:
         """手工查询：scope 为组号（组成员查询）或 ALL_GROUPS（通用查询）。"""
         with self.lock:
             if port_id not in {p["id"] for p in PORTS}:
@@ -178,6 +204,8 @@ class Engine:
             if scope != ALL_GROUPS and scope not in {g["id"] for g in GROUPS}:
                 raise ValueError(f"未知组播组 {scope}")
             self.op_queue.append({"op": "query", "port": port_id, "scope": scope})
+            self.seq += 1
+            return self._snapshot_locked()
 
     def _validate(self, decoder_id: str, group_id: str) -> None:
         if decoder_id not in {d["id"] for d in DECODERS}:
@@ -189,9 +217,17 @@ class Engine:
     # 推进一步（一拍）
     # ------------------------------------------------------------------
 
-    def tick(self) -> None:
+    def tick(self) -> dict:
+        """推进一拍，并在同一把锁内返回该拍完成时刻的不可变快照。
+
+        并发的多个 tick 请求会被锁串行化，每个请求各走一拍、各回各拍；
+        与复位交错时，先完成的请求仍拿到自己那拍的快照，不会看到复位后
+        的第 0 拍。
+        """
         with self.lock:
+            self.seq += 1
             self._tick_locked()
+            return self._snapshot_locked()
 
     def _tick_locked(self) -> None:
         b = self.beat + 1
@@ -346,44 +382,50 @@ class Engine:
     # ------------------------------------------------------------------
 
     def snapshot(self) -> dict:
+        """当前状态的不可变快照（纯数据，与引擎后续变更完全脱钩）。"""
         with self.lock:
-            group_ids = [g["id"] for g in GROUPS]
-            # 转发矩阵
-            matrix = {}
-            for p in PORTS:
-                matrix[p["id"]] = {}
-                for g in group_ids:
-                    state = self.fwd.get((p["id"], g), "off")
-                    st = self.pending.get((p["id"], g))
-                    matrix[p["id"]][g] = {
-                        "state": state,
-                        "deadline": st.deadline if st else None,
-                    }
-            # 每端口每组的成员解码器
-            membership = {p["id"]: {g: [] for g in group_ids} for p in PORTS}
-            for d in DECODERS:
-                for g in group_ids:
-                    if g in self.subs[d["id"]]:
-                        membership[d["port"]][g].append(d["id"])
-            # 最近的包（默认展示全部，前端可折叠）
-            packets = [
-                {"beat": pk.beat, "port": pk.port, "group": pk.group, "dst": pk.dst}
-                for pk in self.packets
-            ]
-            events = [
-                {"beat": e.beat, "kind": e.kind, "port": e.port,
-                 "group": e.group, "actor": e.actor, "text": e.text}
-                for e in self.events
-            ]
-            queries = [
-                {"beat": q.beat, "port": q.port,
-                 "scope": q.scope if q.scope != ALL_GROUPS else "ALL",
-                 "reason": q.reason, "deadline": q.deadline}
-                for bq in self.queries_by_beat.values() for q in bq
-            ]
-            return {
-                "beat": self.beat,
-                "groups": GROUPS,
+            return self._snapshot_locked()
+
+    def _snapshot_locked(self) -> dict:
+        group_ids = [g["id"] for g in GROUPS]
+        # 转发矩阵
+        matrix = {}
+        for p in PORTS:
+            matrix[p["id"]] = {}
+            for g in group_ids:
+                state = self.fwd.get((p["id"], g), "off")
+                st = self.pending.get((p["id"], g))
+                matrix[p["id"]][g] = {
+                    "state": state,
+                    "deadline": st.deadline if st else None,
+                }
+        # 每端口每组的成员解码器
+        membership = {p["id"]: {g: [] for g in group_ids} for p in PORTS}
+        for d in DECODERS:
+            for g in group_ids:
+                if g in self.subs[d["id"]]:
+                    membership[d["port"]][g].append(d["id"])
+        # 最近的包（默认展示全部，前端可折叠）
+        packets = [
+            {"beat": pk.beat, "port": pk.port, "group": pk.group, "dst": pk.dst}
+            for pk in self.packets
+        ]
+        events = [
+            {"beat": e.beat, "kind": e.kind, "port": e.port,
+             "group": e.group, "actor": e.actor, "text": e.text}
+            for e in self.events
+        ]
+        queries = [
+            {"beat": q.beat, "port": q.port,
+             "scope": q.scope if q.scope != ALL_GROUPS else "ALL",
+             "reason": q.reason, "deadline": q.deadline}
+            for bq in self.queries_by_beat.values() for q in bq
+        ]
+        return {
+            "seq": self.seq,
+            "epoch": self.epoch,
+            "beat": self.beat,
+            "groups": GROUPS,
                 "ports": PORTS,
                 "decoders": [
                     {"id": d["id"], "port": d["port"],

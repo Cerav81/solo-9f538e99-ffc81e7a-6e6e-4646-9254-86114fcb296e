@@ -68,12 +68,25 @@
   .queued { font-size:12px; color:var(--amber); }
   code { background:var(--panel2); padding:1px 6px; border-radius:6px; }
   .pkt-wrap { max-height:420px; overflow:auto; }
+  .late-banner { background:rgba(245,158,11,.15); border:1px solid var(--amber);
+                 color:#fcd34d; border-radius:10px; padding:10px 14px; }
+  .late-card { border:1px solid var(--amber); border-radius:10px; padding:12px 14px;
+               margin-bottom:12px; background:var(--panel2); }
+  .late-card h3 { margin:0 0 8px; font-size:14px; color:#fcd34d; }
+  .late-grid { display:grid; grid-template-columns:1fr 1fr 1fr; gap:12px; }
+  @media (max-width:960px){ .late-grid{grid-template-columns:1fr;} }
+  .late-col h4 { margin:0 0 6px; font-size:13px; color:var(--cyan); }
+  .late-col ul { margin:0; padding-left:18px; font-size:12.5px; }
+  .late-meta { font-size:12px; color:var(--muted); margin-bottom:8px; }
+  .pkt-chip { display:inline-block; border:1px solid var(--line); border-radius:6px;
+              padding:1px 8px; margin:2px 4px 2px 0; font-size:12px; }
+  .pkt-chip.got { border-color:var(--green); color:#86efac; }
 </style>
 </head>
 <body>
 <header>
   <h1>📡 IGMPv2 退组演练（双端口 / 三路视频组播）</h1>
-  <span class="beat-badge">当前拍：<span id="beat">0</span></span>
+  <span class="beat-badge">第 <span id="epoch">1</span> 轮 · 第 <span id="beat">0</span> 拍</span>
   <div class="toolbar">
     <button class="primary" onclick="act('tick')">▶ 推进一拍</button>
     <button class="danger" onclick="act('reset')">↺ 复位场景</button>
@@ -91,6 +104,8 @@
       <li>解码器在下一拍按当前订阅应答查询；同一端口同一组仅编号最小的解码器发报告（IGMPv2 报告抑制）。</li>
       <li>窗口内重新入组：成员报告立即恢复转发，流量不中断。</li>
       <li>每路视频流每拍向仍在转发的端口下发一个本地 UDP 探测包，见下方实收探测包表。</li>
+      <li>多标签页并发操作：每个请求各走一拍并返回自己那一刻的快照（标明轮次/拍号/操作序号）；
+        迟到的旧响应不会覆盖本页较新场景，而是收进下方「迟到结果」面板供逐拍核对。</li>
     </ul>
   </section>
 
@@ -123,6 +138,15 @@
     <div class="pkt-wrap"><table id="packets"><thead></thead><tbody></tbody></table></div>
   </section>
 
+  <section class="card" id="late-panel-card" style="display:none">
+    <h2>🕘 迟到结果（另一标签页已推进/复位，主视图保留较新场景，不被覆盖）</h2>
+    <div class="toolbar" style="margin-bottom:10px">
+      <span class="muted">每张卡片是某个请求完成时返回的独立快照，可单独核对这一拍的查询、成员报告与各端口实收探测包。</span>
+      <button onclick="clearLate()">清空迟到结果</button>
+    </div>
+    <div id="late-panel"></div>
+  </section>
+
   <section class="card">
     <h2>协议事件日志（查询 / 成员报告 / 退组 / 转发变化）</h2>
     <div class="log" id="log"></div>
@@ -132,8 +156,17 @@
 <script>
 const GROUP_IDS = {{ snap.groups | map(attribute='id') | list | tojson }};
 let snap = {{ snap | tojson }};
+// 迟到结果队列：到达时已比主视图更旧的请求快照，只进这里、不覆盖主视图
+const lateResults = [];
+let lateSeq = 0;
 const KIND_LABEL = {join:'入组', leave:'退组', query:'查询', report:'成员报告',
                     'fwd-on':'开始转发', 'fwd-off':'停止转发', info:'提示'};
+const ACTION_LABEL = {tick:'推进一拍', reset:'复位场景', join:'入组', leave:'退组', query:'手工查询'};
+
+// 响应新旧由单调递增的操作序号 seq 决定（复位也不归零）；
+// (epoch, beat) 只作为“第几轮第几拍”的展示标签。
+function skey(s) { return s.seq; }
+function cmpKey(a, b) { return a - b; }
 
 async function act(path, body) {
   const resp = await fetch('/api/' + path, {
@@ -142,11 +175,19 @@ async function act(path, body) {
   });
   const data = await resp.json();
   if (!data.ok) { alert(data.error); return; }
-  snap = data.snap;
+  const incoming = data.snap;
+  // 序号不小于当前视图就采用（含排队操作等同拍响应，其 seq 仍在递增）；
+  // 严格更旧的迟到响应进入迟到结果面板，绝不覆盖已经显示的较新场景。
+  if (cmpKey(skey(incoming), skey(snap)) >= 0) {
+    snap = incoming;
+  } else {
+    lateResults.push({seq: ++lateSeq, action: path, snap: incoming});
+  }
   render();
 }
 
 function render() {
+  document.getElementById('epoch').textContent = snap.epoch;
   document.getElementById('beat').textContent = snap.beat;
   document.getElementById('queued').textContent = snap.queued_ops.length
     ? '已排队 ' + snap.queued_ops.length + ' 个操作，将在下一拍生效' : '';
@@ -155,7 +196,64 @@ function render() {
   renderQueryTable();
   renderMatrix();
   renderPackets();
+  renderLate();
   renderLog();
+}
+
+function renderLate() {
+  const card = document.getElementById('late-panel-card');
+  const el = document.getElementById('late-panel');
+  if (!lateResults.length) { card.style.display = 'none'; el.innerHTML = ''; return; }
+  card.style.display = '';
+  // 最新的迟到结果排在最前
+  el.innerHTML = lateResults.slice().reverse().map(item => {
+    const s = item.snap;
+    const beatPkts = s.packets.filter(p => p.beat === s.beat);
+    const beatEvents = s.events.filter(e => e.beat === s.beat);
+    const beatQueries = s.queries.filter(q => q.beat === s.beat);
+    const reports = beatEvents.filter(e => e.kind === 'report');
+    const leaves = beatEvents.filter(e => e.kind === 'leave');
+    const joins = beatEvents.filter(e => e.kind === 'join');
+    const li = (x) => `<li>${x}</li>`;
+    const pktHtml = s.ports.map(p => {
+      const gs = GROUP_IDS.map(g => {
+        const got = beatPkts.some(pk => pk.port === p.id && pk.group === g);
+        return `<span class="pkt-chip ${got ? 'got' : ''}">${g}${got ? ' ●' : ' ○'}</span>`;
+      }).join('');
+      return `<div><strong>${p.id}</strong>：${gs}</div>`;
+    }).join('');
+    const queryHtml = beatQueries.length
+      ? beatQueries.map(q => li(`第${q.beat}拍 ${q.port} ${q.scope === 'ALL' ? '通用查询' : '组成员查询 ' + q.scope}`
+          + `（${q.reason === 'leave' ? '退组触发' : '手工发起'}，窗口截止第 ${q.deadline} 拍）`)).join('')
+      : li('<span class="muted">本拍无查询</span>');
+    const reportHtml = reports.length
+      ? reports.map(e => li(`${e.actor} @ ${e.port} / ${e.group}：${e.text}`)).join('')
+      : li('<span class="muted">本拍无成员报告</span>');
+    const otherHtml = leaves.concat(joins).map(e => li(`${KIND_LABEL[e.kind]}：${e.text}`)).join('');
+    return `<div class="late-card">
+      <h3>迟到结果 #${item.seq}：${ACTION_LABEL[item.action] || item.action}
+        返回第 ${s.epoch} 轮 · 第 ${s.beat} 拍（操作序号 ${s.seq}）
+        <button style="float:right" onclick="dismissLate(${item.seq})">移除此条</button></h3>
+      <div class="late-meta">请求完成时的独立快照：转发状态、协议日志与 UDP 实收均以这一刻为准
+        （主视图当前为第 ${snap.epoch} 轮 · 第 ${snap.beat} 拍，不受此卡片影响）</div>
+      <div class="late-grid">
+        <div class="late-col"><h4>本拍查询</h4><ul>${queryHtml}</ul></div>
+        <div class="late-col"><h4>本拍成员报告</h4><ul>${reportHtml}${otherHtml}</ul></div>
+        <div class="late-col"><h4>本拍 UDP 实收（●收到 / ○未收）</h4>${pktHtml}</div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function dismissLate(lateId) {
+  const i = lateResults.findIndex(x => x.seq === lateId);
+  if (i >= 0) lateResults.splice(i, 1);
+  render();
+}
+
+function clearLate() {
+  lateResults.length = 0;
+  render();
 }
 
 function renderDecoders() {
